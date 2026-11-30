@@ -245,6 +245,31 @@ void SortPartitionsByLetter(std::vector<Partition>* partitions) {
               });
 }
 
+// 路径所在卷对应的物理磁盘号：用于识别“当前系统所在设备”和“程序自身所在设备”。
+std::uint32_t DiskNumberForPath(const std::wstring& path) {
+    wchar_t mount[MAX_PATH] = {};
+    if (!GetVolumePathNameW(path.c_str(), mount, MAX_PATH)) {
+        return UINT32_MAX;
+    }
+    wchar_t volume[MAX_PATH] = {};
+    if (!GetVolumeNameForVolumeMountPointW(mount, volume, MAX_PATH)) {
+        return UINT32_MAX;
+    }
+    HANDLE handle = CreateFileW(
+        storage::OpenableVolumePath(volume).c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return UINT32_MAX;
+    STORAGE_DEVICE_NUMBER number = {};
+    DWORD returned = 0;
+    const bool ok =
+        DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                        &number, sizeof(number), &returned, nullptr) &&
+        number.DeviceType == FILE_DEVICE_DISK;
+    CloseHandle(handle);
+    return ok ? number.DeviceNumber : UINT32_MAX;
+}
+
 }  // namespace
 
 std::vector<Device> EnumerateDevices(const DeviceFilter& filter) {
@@ -253,6 +278,18 @@ std::vector<Device> EnumerateDevices(const DeviceFilter& filter) {
                  filter.include_hidden ? 1 : 0, filter.include_esp ? 1 : 0,
                  filter.include_msr ? 1 : 0,
                  filter.include_other_hidden ? 1 : 0);
+
+    // Windows To Go：当前运行的系统就在这块盘上，按内置硬盘处理，不显示
+    // 也不允许弹出。程序自身所在的设备仍要显示，但禁止弹出。
+    wchar_t windows_dir[MAX_PATH] = {};
+    GetSystemWindowsDirectoryW(windows_dir, MAX_PATH);
+    const std::uint32_t system_disk = DiskNumberForPath(windows_dir);
+    wchar_t module_path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, module_path, MAX_PATH);
+    const std::uint32_t app_disk = DiskNumberForPath(module_path);
+    USB_LOG_INFO(L"devices", L"系统卷 disk=%u；程序所在卷 disk=%u",
+                 static_cast<unsigned>(system_disk),
+                 static_cast<unsigned>(app_disk));
 
     wchar_t volume_name[MAX_PATH] = {};
     HANDLE find = FindFirstVolumeW(volume_name, MAX_PATH);
@@ -272,6 +309,12 @@ std::vector<Device> EnumerateDevices(const DeviceFilter& filter) {
         if (probe.bus_type != BusTypeUsb) {  // 只关心 USB 总线
             USB_LOG_DEBUG(L"devices", L"跳过卷（bus=%d）%s",
                           static_cast<int>(probe.bus_type), volume_name);
+            continue;
+        }
+        if (probe.disk_number == system_disk) {
+            USB_LOG_INFO(L"devices",
+                         L"跳过卷（当前系统所在设备，按内置硬盘处理）%s",
+                         volume_name);
             continue;
         }
 
@@ -316,6 +359,10 @@ std::vector<Device> EnumerateDevices(const DeviceFilter& filter) {
             fresh.removable_media = probe.removable_media;
             fresh.solid_state = probe.solid_state;
             fresh.physical_size = probe.disk_size;
+            // 规则优先级：内置/系统卷先按内置硬盘处理（直接不显示），
+            // 只有程序运行在外置、且不是系统卷的设备上时才显示并禁止弹出。
+            fresh.app_disk = probe.disk_number == app_disk &&
+                             probe.disk_number != system_disk;
             std::wstring pnp_name = storage::PnpDisplayName(probe.disk_number);
             if (pnp_name.empty()) {
                 fresh.title = text::DeviceTitle(probe.vendor, probe.product,

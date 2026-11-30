@@ -133,6 +133,8 @@ Settings SettingsStore::Load() const {
         ReadInt(path_, L"SkipCloseConfirm", 0) != 0;
     settings.empty_hide_seconds = ReadInt(path_, L"EmptyHideSec", 0);
     settings.edge_collapse = ReadInt(path_, L"EdgeCollapse", 0) != 0;
+    settings.hide_fullscreen =
+        ReadInt(path_, L"HideFullscreen", 0) != 0;
     settings.hotkey_mods = ReadInt(path_, L"HotkeyMods", 0);
     settings.hotkey_vk = ReadInt(path_, L"HotkeyVk", 0);
     settings.show_hidden_partitions =
@@ -199,6 +201,9 @@ bool SettingsStore::Save(const Settings& settings) const {
          ok;
     ok = WriteInt(path_, L"EmptyHideSec", settings.empty_hide_seconds) && ok;
     ok = WriteInt(path_, L"EdgeCollapse", settings.edge_collapse ? 1 : 0) && ok;
+    ok = WriteInt(path_, L"HideFullscreen",
+                  settings.hide_fullscreen ? 1 : 0) &&
+         ok;
     ok = WriteInt(path_, L"HotkeyMods", settings.hotkey_mods) && ok;
     ok = WriteInt(path_, L"HotkeyVk", settings.hotkey_vk) && ok;
     ok = WriteInt(path_, L"ShowHiddenPartitions",

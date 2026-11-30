@@ -2,6 +2,7 @@
 
 #include <d2d1helper.h>
 #include <dbt.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -26,7 +27,7 @@
 #include "core/update_schedule.h"
 #include "core/version.h"
 #include "ui/draw.h"
-#include "ui/pointer.h"
+#include "ui/gesture.h"
 
 namespace usb::app {
 namespace {
@@ -54,6 +55,12 @@ constexpr UINT_PTR kTimerAction = 7;
 constexpr UINT_PTR kTimerTrayHealth = 8;
 constexpr UINT_PTR kTimerOccupantsRefresh = 9;
 constexpr UINT_PTR kTimerUpdateAuto = 10;
+constexpr UINT_PTR kTimerFullscreen = 11;
+
+// 全屏应用的轮询间隔：500ms 足够跟上切换全屏/退出全屏。
+constexpr UINT kFullscreenPollMs = 500;
+// 窗口矩形与显示器边界的容差，兼容边框取整误差。
+constexpr int kFullscreenTolerancePx = 2;
 
 // 启动后延迟判断一次自动更新，避开启动期的扫描与绘制。
 constexpr UINT kUpdateStartupDelayMs = 5000;
@@ -153,6 +160,75 @@ RECT MonitorAreaForWindow(HWND hwnd) {
     if (monitor && GetMonitorInfoW(monitor, &info)) return info.rcMonitor;
     return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
                 GetSystemMetrics(SM_CYSCREEN)};
+}
+
+// 桌面、任务栏、任务视图等系统外壳窗口即使铺满屏幕也不能当作全屏应用。
+bool IsShellWindowClass(const wchar_t* cls) {
+    static constexpr const wchar_t* kClasses[] = {
+        L"Progman",
+        L"WorkerW",
+        L"Shell_TrayWnd",
+        L"Shell_SecondaryTrayWnd",
+        L"MultitaskingViewFrame",
+        L"ForegroundStaging",
+        L"XamlExplorerHostIslandWindow",
+        L"TaskListThumbnailWnd",
+    };
+    for (const wchar_t* name : kClasses) {
+        if (lstrcmpiW(cls, name) == 0) return true;
+    }
+    return false;
+}
+
+// 前台窗口是否是覆盖其所在显示器的全屏应用。
+// 普通最大化窗口即使因为任务栏自动隐藏而铺满显示器，也仍带标题栏、
+// 处于最大化状态，需要和真正的全屏窗口区分开。
+bool ForegroundIsFullscreenApp() {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground || !IsWindowVisible(foreground) ||
+        IsIconic(foreground)) {
+        return false;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+
+    // 虚拟桌面/后台 UWP 的窗口仍可能被报告为前台，cloaked 的直接忽略。
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(foreground, DWMWA_CLOAKED, &cloaked,
+                                        sizeof(cloaked))) &&
+        cloaked) {
+        return false;
+    }
+
+    wchar_t cls[256] = {};
+    if (GetClassNameW(foreground, cls, 256) <= 0 ||
+        IsShellWindowClass(cls)) {
+        return false;
+    }
+    // PowerPoint 放映窗口的固定类名：无论窗口样式如何都按全屏处理。
+    if (lstrcmpiW(cls, L"screenClass") == 0) return true;
+
+    // 带标题栏的最大化窗口是普通最大化，不隐藏主窗口。
+    if (IsZoomed(foreground) &&
+        (GetWindowLongW(foreground, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) {
+        return false;
+    }
+
+    RECT window = {};
+    if (!GetWindowRect(foreground, &window)) return false;
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    const HMONITOR target =
+        MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+    if (!target || !GetMonitorInfoW(target, &monitor)) return false;
+
+    // 只要求覆盖该窗口所在的显示器：多显示器下另一块屏幕保持原样。
+    const RECT& area = monitor.rcMonitor;
+    return window.left <= area.left + kFullscreenTolerancePx &&
+           window.top <= area.top + kFullscreenTolerancePx &&
+           window.right >= area.right - kFullscreenTolerancePx &&
+           window.bottom >= area.bottom - kFullscreenTolerancePx;
 }
 
 float WindowDpi(HWND hwnd) {
@@ -368,8 +444,7 @@ bool Application::Initialize(HINSTANCE instance, bool start_hidden) {
                             nullptr, instance, this);
     if (!hwnd_) return false;
     view_.Attach(hwnd_);
-    // 注册触摸：主窗口的滚动条与内容区都支持手指拖动。
-    RegisterTouchWindow(hwnd_, 0);
+    ui::EnableVerticalPanGesture(hwnd_);
     {
         std::lock_guard<std::mutex> lock(post_target_->mutex);
         post_target_->hwnd = hwnd_;
@@ -434,6 +509,7 @@ bool Application::Initialize(HINSTANCE instance, bool start_hidden) {
     // 删掉上一次自我替换留下的 .old。延迟几秒避开启动期的扫描与绘制。
     SetTimer(hwnd_, kTimerUpdateAuto, kUpdateStartupDelayMs, nullptr);
     SyncHotkey(true);
+    SyncFullscreenWatch();
     return true;
 }
 
@@ -603,8 +679,10 @@ void Application::ApplyTopMost() {
 void Application::RaiseMainWindow(bool activate) {
     if (!hwnd_) return;
     if (settings_.top_most) {
-        // 已置顶时窗口本身就在最上层，保持原有行为（不额外抢焦点）。
+        // 置顶窗口被其他应用抢到前台时仍可能不是活动窗口：主动唤出时
+        // 重新压到置顶层并取得前台焦点，否则快捷键“切到最前”没有效果。
         ApplyTopMost();
+        if (activate) ActivateForeground();
         return;
     }
     // 临时置顶不受前台锁限制，保证即使激活失败窗口也在所有窗口之前。
@@ -693,6 +771,7 @@ void Application::ApplySettings(const Settings& settings) {
 
     ApplyTopMost();
     ApplyRefreshTimer();
+    SyncFullscreenWatch();
     if (update_changed) {
         // 重新排期：关闭自动更新时停掉轮询；重新打开后 5 秒再判断一次。
         KillTimer(hwnd_, kTimerUpdateAuto);
@@ -1787,6 +1866,10 @@ void Application::ShowTrayMenu() {
 }
 
 void Application::ShowFromTray(bool activate) {
+    if (settings_.hide_fullscreen && ForegroundIsFullscreenApp()) {
+        // 全屏期间用户主动唤出窗口：本次全屏会话内不要再次自动隐藏。
+        fullscreen_override_ = true;
+    }
     if (edge_collapsed_) {
         RestoreFromEdgeBar(activate);
         return;
@@ -1826,14 +1909,67 @@ void Application::ArmEmptyHideTimer() {
         settings_.empty_hide_seconds == 0) {
         return;
     }
-    // -1 表示“立即隐藏”，用最短定时器等待一次消息循环，避免在扫描
-    // 回调里直接隐藏窗口造成重入。
-    const UINT delay =
-        settings_.empty_hide_seconds < 0
-            ? 1u
-            : static_cast<UINT>(settings_.empty_hide_seconds) * 1000;
+    // -1 表示立即隐藏：走 1ms 定时器让出一次消息循环，避免在扫描回调里
+    // 直接隐藏造成重入；其余按秒数计时。
+    const UINT delay = settings_.empty_hide_seconds < 0
+                           ? 1u
+                           : static_cast<UINT>(settings_.empty_hide_seconds) *
+                                 1000u;
     SetTimer(hwnd_, kTimerEmptyHide, delay, nullptr);
     empty_hide_armed_ = true;
+}
+
+// ---------------------------------------------------------------------------
+// 全屏应用
+// ---------------------------------------------------------------------------
+
+void Application::SyncFullscreenWatch() {
+    if (!hwnd_) return;
+    KillTimer(hwnd_, kTimerFullscreen);
+    if (!settings_.hide_fullscreen) {
+        fullscreen_override_ = false;
+        RestoreAfterFullscreen();
+        return;
+    }
+    SetTimer(hwnd_, kTimerFullscreen, kFullscreenPollMs, nullptr);
+    CheckFullscreenApp();
+}
+
+void Application::CheckFullscreenApp() {
+    if (!hwnd_ || !settings_.hide_fullscreen) return;
+    if (!ForegroundIsFullscreenApp()) {
+        fullscreen_override_ = false;
+        RestoreAfterFullscreen();
+        return;
+    }
+    // 用户在本次全屏会话中主动唤出过窗口，保持现状。
+    if (fullscreen_override_ || fullscreen_hidden_) return;
+    // 只处理“当前可见、未收起到托盘/悬浮条”的主窗口；其余状态说明本来
+    // 就不可见，不记录前置状态，全屏结束后也不额外弹出。
+    if (in_tray_ || edge_collapsed_ || !IsWindowVisible(hwnd_)) return;
+
+    // 进入全屏：停止“无设备自动隐藏”，避免退出全屏时立即又被隐藏。
+    // 不设置 in_tray_、不记录位置、不播放动画，退出全屏时原地恢复。
+    KillTimer(hwnd_, kTimerEmptyHide);
+    empty_hide_armed_ = false;
+    fullscreen_hidden_ = true;
+    ShowWindow(hwnd_, SW_HIDE);
+    USB_LOG_INFO(L"app", L"全屏应用在前台，隐藏主窗口");
+}
+
+void Application::RestoreAfterFullscreen() {
+    if (!fullscreen_hidden_) return;
+    fullscreen_hidden_ = false;
+    // 全屏期间用户可能通过托盘/快捷键隐藏或收起，这种情况保持用户选择，
+    // 不再多弹一次；其余情况恢复到全屏前的可见状态。
+    if (hwnd_ && !in_tray_ && !edge_collapsed_ &&
+        !IsWindowVisible(hwnd_)) {
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        // 不激活：把焦点留给刚退出全屏的应用。
+        RaiseMainWindow(false);
+        PaintNow();
+    }
+    ArmEmptyHideTimer();
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,6 +2073,10 @@ void Application::CollapseToEdgeBar(int edge) {
 
 void Application::RestoreFromEdgeBar(bool activate) {
     if (!edge_collapsed_ || !hwnd_) return;
+    if (settings_.hide_fullscreen && ForegroundIsFullscreenApp()) {
+        // 全屏期间从悬浮条唤出，同样视为用户主动显示。
+        fullscreen_override_ = true;
+    }
     edge_bar_.Hide();
     edge_bar_.Destroy();
     edge_collapsed_ = false;
@@ -2112,6 +2252,9 @@ void Application::OnTimer(UINT_PTR timer) {
         case kTimerOccupantsRefresh:
             CheckOccupantsRefresh();
             break;
+        case kTimerFullscreen:
+            CheckFullscreenApp();
+            break;
         case kTimerUpdateAuto: {
             KillTimer(hwnd_, kTimerUpdateAuto);
             RunScheduledUpdateCheck(!update_startup_done_);
@@ -2232,63 +2375,64 @@ LRESULT Application::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
                        : HTTRANSPARENT;
         }
 
-        case WM_TOUCH: {
-            const UINT count = LOWORD(wparam);
-            std::vector<TOUCHINPUT> inputs(count);
-            if (count == 0 ||
-                !GetTouchInputInfo(reinterpret_cast<HTOUCHINPUT>(lparam), count,
-                                   inputs.data(), sizeof(TOUCHINPUT))) {
-                CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lparam));
+        case WM_GESTURE: {
+            GESTUREINFO info = {};
+            info.cbSize = sizeof(info);
+            if (!GetGestureInfo(reinterpret_cast<HGESTUREINFO>(lparam),
+                                &info)) {
                 return 0;
             }
-            for (const TOUCHINPUT& input : inputs) {
-                // TOUCHINPUT 坐标是物理屏幕的百分之一像素。
-                POINT point = {static_cast<LONG>(input.x / 100),
-                               static_cast<LONG>(input.y / 100)};
+            LRESULT handled = 0;
+            if (info.dwID == GID_BEGIN || info.dwID == GID_PAN) {
+                POINT point = {info.ptsLocation.x, info.ptsLocation.y};
                 ScreenToClient(hwnd, &point);
-                const float x = point.x / scale_;
                 const float y = point.y / scale_;
-                if ((input.dwFlags & TOUCHEVENTF_DOWN) != 0) {
-                    if (touch_contact_active_) continue;
-                    touch_contact_active_ = true;
-                    touch_contact_id_ = input.dwID;
-                    view_.OnPointerDown(x, y, ui::PointerSource::Touch);
-                } else if ((input.dwFlags & TOUCHEVENTF_MOVE) != 0) {
-                    if (!touch_contact_active_ ||
-                        input.dwID != touch_contact_id_) {
-                        continue;
-                    }
-                    view_.OnPointerMove(x, y, ui::PointerSource::Touch);
-                } else if ((input.dwFlags & TOUCHEVENTF_UP) != 0) {
-                    if (!touch_contact_active_ ||
-                        input.dwID != touch_contact_id_) {
-                        continue;
-                    }
-                    touch_contact_active_ = false;
-                    const ui::ViewAction action =
-                        view_.OnPointerUp(x, y, ui::PointerSource::Touch);
-                    if (GetCapture() == hwnd) ReleaseCapture();
-                    if (action.kind != ui::ActionKind::None) OnAction(action);
+                if (info.dwID == GID_BEGIN) {
+                    // 按下已落在滚动条/按钮/标题栏并接管了鼠标时，手势不介入，
+                    // 同时上报“已处理”，避免系统默认处理打断正在进行的拖动。
+                    const bool control_drag = GetCapture() == hwnd;
+                    const float x = point.x / scale_;
+                    scroll_gesture_ =
+                        view_.BeginScrollGesture(x, y);
+                    pan_active_ = !scroll_gesture_ && !control_drag &&
+                                  view_.CanPanAt(x, y);
+                    pan_last_y_ = y;
+                    if (pan_active_) view_.CancelPress();
+                    if (scroll_gesture_ || control_drag) handled = 1;
+                } else if (scroll_gesture_) {
+                    view_.DragScrollTo(y);
+                    StartAnimation();
+                    handled = 1;
+                } else if (pan_active_) {
+                    const float delta = pan_last_y_ - y;
+                    pan_last_y_ = y;
+                    view_.PanBy(delta);
+                    StartAnimation();
+                    handled = 1;
+                } else if (GetCapture() == hwnd) {
+                    handled = 1;
                 }
+            } else if (info.dwID == GID_END) {
+                view_.EndScrollGesture();
+                scroll_gesture_ = false;
+                pan_active_ = false;
+                StartAnimation();
             }
-            CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lparam));
-            StartAnimation();
-            return 0;
+            CloseGestureInfoHandle(reinterpret_cast<HGESTUREINFO>(lparam));
+            return handled;
         }
 
         case WM_LBUTTONDOWN: {
-            if (in_tray_ || ui::IsPromotedPointerMouse()) return 0;
+            if (in_tray_) return 0;
             const float x = GET_X_LPARAM(lparam) / scale_;
             const float y = GET_Y_LPARAM(lparam) / scale_;
-            const ui::ViewAction action =
-                view_.OnPointerDown(x, y, ui::PointerSource::Mouse);
+            const ui::ViewAction action = view_.OnMouseDown(x, y);
             if (action.kind != ui::ActionKind::None) OnAction(action);
             StartAnimation();
             return 0;
         }
 
         case WM_MOUSEMOVE: {
-            if (ui::IsPromotedPointerMouse()) return 0;
             if (!tracking_leave_) {
                 TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&track);
@@ -2297,8 +2441,7 @@ LRESULT Application::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             if (empty_hide_armed_ && devices_->empty()) ArmEmptyHideTimer();
             const float x = GET_X_LPARAM(lparam) / scale_;
             const float y = GET_Y_LPARAM(lparam) / scale_;
-            const ui::ViewAction action =
-                view_.OnPointerMove(x, y, ui::PointerSource::Mouse);
+            const ui::ViewAction action = view_.OnMouseMove(x, y);
             if (action.kind != ui::ActionKind::None) OnAction(action);
             // 只有真的需要过渡动画时才启动定时器：拖动窗口时画面不变，
             // 每帧整窗重绘会拖慢窗口跟随，还会和拖动抢消息队列。
@@ -2313,14 +2456,31 @@ LRESULT Application::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             return 0;
 
         case WM_LBUTTONUP: {
-            if (ui::IsPromotedPointerMouse()) return 0;
             const float x = GET_X_LPARAM(lparam) / scale_;
             const float y = GET_Y_LPARAM(lparam) / scale_;
-            const ui::ViewAction action =
-                view_.OnPointerUp(x, y, ui::PointerSource::Mouse);
+            const ui::ViewAction action = view_.OnMouseUp(x, y);
             if (action.kind != ui::ActionKind::None) OnAction(action);
             StartAnimation();
             return 0;
+        }
+
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP: {
+            // 长按滚动条会被系统翻译成右键，只屏蔽滚动条区域内的这次右键。
+            const float x = GET_X_LPARAM(lparam) / scale_;
+            const float y = GET_Y_LPARAM(lparam) / scale_;
+            if (view_.IsScrollBarPoint(x, y)) return 0;
+            break;
+        }
+
+        case WM_CONTEXTMENU: {
+            POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (point.x == -1 && point.y == -1) break;  // 键盘触发的菜单
+            ScreenToClient(hwnd_, &point);
+            if (view_.IsScrollBarPoint(point.x / scale_, point.y / scale_)) {
+                return 0;
+            }
+            break;
         }
 
         case WM_CAPTURECHANGED:
@@ -2354,6 +2514,12 @@ LRESULT Application::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             if (wparam == DBT_DEVICEARRIVAL ||
                 wparam == DBT_DEVICEREMOVECOMPLETE ||
                 wparam == DBT_DEVNODES_CHANGED) {
+                if (wparam == DBT_DEVICEARRIVAL && hwnd_) {
+                    // 设备已到达但扫描尚未完成，先取消待触发的空列表隐藏，
+                    // 否则可能在扫描前把窗口收起、随后又弹出来。
+                    KillTimer(hwnd_, kTimerEmptyHide);
+                    empty_hide_armed_ = false;
+                }
                 RequestScan(300);
                 return TRUE;
             }
@@ -2644,9 +2810,13 @@ LRESULT Application::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
 
         case WM_HOTKEY:
             if (wparam == kHotkeyId) {
+                // 判据是“窗口是否在最前”而不是“是否可见”：被遮挡或在
+                // 后台时先切到最前，确认已经是最前才隐藏。始终置顶但被
+                // 其他应用取得前台时同样按“不在最前”处理。
                 if (edge_collapsed_) {
                     RestoreFromEdgeBar(true);
-                } else if (IsWindowVisible(hwnd_) && !in_tray_) {
+                } else if (IsWindowVisible(hwnd_) && !in_tray_ &&
+                           GetForegroundWindow() == hwnd_) {
                     HideToTray();
                 } else {
                     ShowFromTray(true);

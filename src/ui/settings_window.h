@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "core/settings.h"
-#include "ui/pointer.h"
 #include "ui/text.h"
 #include "ui/theme.h"
 
@@ -78,35 +77,21 @@ private:
     D2D1_RECT_F ShortcutRect(int row) const;
     D2D1_RECT_F ShortcutClearRect(int row) const;
     D2D1_RECT_F CloseRect() const;
+    D2D1_RECT_F ScrollBarRect() const;
+    D2D1_RECT_F ScrollThumbRect() const;
+    void BeginScrollDrag(float y);
+    void DragScrollTo(float y);
+    void EndScrollDrag();
+    void UpdateScrollGrow();
     int HitRow(float x, float y) const;
 
     void ToggleRow(int row);
     void ChooseRow(int row);
-    void CancelHotkeyCaptureAt(float x, float y);
-    void HandleRowClick(float x, float y);
     void HandleHotkeyCapture(int vk);
     void ClearHotkey();
     void ApplyHotkey(int mods, int vk);
     void NotifyChange();
     void SetScroll(float value);
-
-    // 滚动条：几何与拖动（鼠标与触摸共用）。
-    float ScrollBarCenterX() const;
-    float ScrollTrackTop() const;
-    float ScrollTrackBottom() const;
-    D2D1_RECT_F ScrollTrackRect() const;
-    D2D1_RECT_F ScrollThumbRect() const;
-    D2D1_RECT_F ScrollBarHitRect() const;
-    float ScrollThumbHeight() const;
-    void BeginScrollDrag(float y);
-    void UpdateScrollDrag(float y);
-
-    // 触摸屏入口：把 WM_TOUCH 拆成统一的指针事件。
-    void HandleTouch(UINT count, HTOUCHINPUT handle);
-    // 统一指针输入：鼠标与触摸共用同一套按下/移动/抬起判定。
-    void OnPointerDown(float x, float y, PointerSource source);
-    void OnPointerMove(float x, float y, PointerSource source);
-    void OnPointerUp(float x, float y, PointerSource source);
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -133,25 +118,24 @@ private:
     bool hidden_expanded_ = false;
     bool update_expanded_ = false;
     int open_row_ = -1;
+    // 下拉弹层打开期间窗口收到的按下：用于判定“点在外面”，不依赖轮询。
+    bool menu_press_seen_ = false;
+    POINT menu_press_point_ = {};
     bool tracking_leave_ = false;
-    bool dragging_ = false;
-    POINT drag_cursor_start_ = {};
-    RECT drag_window_start_ = {};
+    // 单指竖直平移手势：仅当起点在内容区且存在滚动条时接管。
+    bool pan_active_ = false;
+    float pan_last_y_ = 0.0f;
+    // 滚动条：hover/按下/拖动任一成立即加粗；拖动直接改 scroll_。
     bool scroll_hover_ = false;
+    bool scroll_pressed_ = false;
     bool scroll_dragging_ = false;
     float scroll_drag_start_y_ = 0.0f;
     float scroll_drag_start_scroll_ = 0.0f;
-    // 统一指针状态：按下先记目标，抬手才触发点击；触摸移动超过阈值
-    // 转为拖动滚动。
-    enum class PointerTarget { None, Close, Row };
-    PointerTarget pointer_target_ = PointerTarget::None;
-    bool pointer_pan_candidate_ = false;
-    bool pointer_panning_ = false;
-    float pointer_press_y_ = 0.0f;
-    float pointer_press_scroll_ = 0.0f;
-    // 触摸屏：只跟踪第一个触点，其余触点在抬手前忽略。
-    bool touch_contact_active_ = false;
-    DWORD touch_contact_id_ = 0;
+    bool scroll_gesture_ = false;
+    float scroll_grow_ = 0.0f;
+    bool dragging_ = false;
+    POINT drag_cursor_start_ = {};
+    RECT drag_window_start_ = {};
 };
 
 }  // namespace usb::ui

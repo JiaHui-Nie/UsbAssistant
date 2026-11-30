@@ -29,6 +29,8 @@ struct Settings {
     bool skip_close_confirm = false;
     int empty_hide_seconds = 0;     // -1 = 立即隐藏，0 = 不自动隐藏
     bool edge_collapse = false;
+    // 前台有全屏应用（含 PowerPoint 放映）时自动隐藏主窗口。
+    bool hide_fullscreen = false;
     // 全局快捷键：mods 为 MOD_* 位组合，vk 为虚拟键码；vk == 0 表示未设置。
     int hotkey_mods = 0;
     int hotkey_vk = 0;

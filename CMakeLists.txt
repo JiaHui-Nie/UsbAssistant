@@ -145,6 +145,18 @@ if(USBASSISTANT_BUILD_TESTS)
 endif()
 
 # ---------------------------------------------------------------------------
+# 开发工具：触摸注入器。用真实触摸注入（按人类速度）观察主窗口/设置窗口的
+# 触摸表现，默认不构建，不进入正式产物。
+# ---------------------------------------------------------------------------
+option(USBASSISTANT_BUILD_DEV_TOOLS "Build developer-only tools" OFF)
+if(USBASSISTANT_BUILD_DEV_TOOLS)
+    add_executable(usbassistant_touch_inject tests/touch_inject.cpp)
+    target_compile_definitions(usbassistant_touch_inject PRIVATE
+        ${USBASSISTANT_DEFS})
+    target_link_libraries(usbassistant_touch_inject PRIVATE user32 shell32)
+endif()
+
+# ---------------------------------------------------------------------------
 # 编译选项 / 运行时库
 # ---------------------------------------------------------------------------
 if(MSVC)
@@ -154,6 +166,10 @@ if(MSVC)
     if(USBASSISTANT_BUILD_TESTS)
         target_compile_options(usbassistant_tests PRIVATE /W4 /utf-8 /permissive-)
     endif()
+    if(USBASSISTANT_BUILD_DEV_TOOLS)
+        target_compile_options(usbassistant_touch_inject PRIVATE
+            /W4 /utf-8 /permissive-)
+    endif()
 else()
     foreach(target UsbAssistant UsbAssistantUpdater usbassistant_core)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -161,6 +177,11 @@ else()
     if(USBASSISTANT_BUILD_TESTS)
         target_compile_options(usbassistant_tests PRIVATE -Wall -Wextra)
         target_link_options(usbassistant_tests PRIVATE
+            -static -static-libgcc -static-libstdc++ -lwinpthread)
+    endif()
+    if(USBASSISTANT_BUILD_DEV_TOOLS)
+        target_compile_options(usbassistant_touch_inject PRIVATE -Wall -Wextra)
+        target_link_options(usbassistant_touch_inject PRIVATE
             -static -static-libgcc -static-libstdc++ -lwinpthread)
     endif()
     target_link_options(UsbAssistant PRIVATE
@@ -187,6 +208,11 @@ set_target_properties(UsbAssistantUpdater PROPERTIES
 )
 if(USBASSISTANT_BUILD_TESTS)
     set_target_properties(usbassistant_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+endif()
+if(USBASSISTANT_BUILD_DEV_TOOLS)
+    set_target_properties(usbassistant_touch_inject PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     )
 endif()

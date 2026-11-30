@@ -32,6 +32,8 @@ struct Device {
     std::uint64_t physical_size = 0;  // 整块物理磁盘容量（几何信息）
     std::uint64_t total = 0;          // 对界面展示的总容量
     std::uint64_t free_bytes = 0;     // 各可用分区剩余空间之和
+    // 本程序自身所在的设备：需要显示，但不提供安全弹出。
+    bool app_disk = false;
 
     bool has_letter() const;
 };

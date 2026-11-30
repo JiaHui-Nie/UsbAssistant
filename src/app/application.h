@@ -131,6 +131,11 @@ private:
     void CollapseToEdgeBar(int edge);
     void RestoreFromEdgeBar(bool activate = true);
 
+    // 全屏应用：前台出现全屏应用时隐藏主窗口，结束后恢复。
+    void SyncFullscreenWatch();
+    void CheckFullscreenApp();
+    void RestoreAfterFullscreen();
+
     // 位置
     POINT DefaultWindowOrigin(int width_px, int height_px) const;
     void ApplyWindowPosition();
@@ -148,6 +153,10 @@ private:
     bool start_hidden_ = false;
     bool in_tray_ = false;
     bool edge_collapsed_ = false;
+    // 主窗口因全屏应用被临时隐藏（与托盘的 in_tray_ 区分）。
+    bool fullscreen_hidden_ = false;
+    // 全屏期间用户主动唤出过窗口：本次全屏会话内不再自动隐藏。
+    bool fullscreen_override_ = false;
 
     SettingsStore store_;
     Settings settings_;
@@ -223,14 +232,16 @@ private:
     bool animating_ = false;
     bool tracking_leave_ = false;
     bool empty_hide_armed_ = false;
-    // 触摸屏：只跟踪第一个触点，其余触点在抬手前忽略。
-    bool touch_contact_active_ = false;
-    DWORD touch_contact_id_ = 0;
     // 启动后的第一次自动更新判断是否已经执行过（设置变更时会重置）。
     bool update_startup_done_ = false;
     // 托盘通知可能重复投递（WM_RBUTTONUP 与 WM_CONTEXTMENU），
     // 菜单显示期间忽略后续通知，避免叠出多个菜单窗口。
     bool tray_menu_open_ = false;
+    // 单指竖直平移手势：只有起点在可滚动的内容区时才接管。
+    bool pan_active_ = false;
+    float pan_last_y_ = 0.0f;
+    // 手势起点在滚动条上：由手势直接拖动滑块。
+    bool scroll_gesture_ = false;
 };
 
 }  // namespace usb::app

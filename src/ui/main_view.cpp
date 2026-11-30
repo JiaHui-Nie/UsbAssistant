@@ -150,7 +150,8 @@ void MainView::BuildLayout(float panel_height) {
     layout.scroll_max = std::max(0.0f, content_height() - viewport_height);
     layout.scrolling = layout.scroll_max > 0.5f;
     if (layout.scrolling) {
-        layout.scroll_bar = Rect(layout.panel.right - 12.0f,
+        // 命中区比可见滚动条宽，便于手指按住；绘制仍按 3~8 DIP 居中。
+        layout.scroll_bar = Rect(layout.panel.right - 16.0f,
                                  layout.content_clip.top,
                                  layout.panel.right - 2.0f,
                                  layout.content_clip.bottom);
@@ -168,9 +169,12 @@ void MainView::BuildLayout(float panel_height) {
             card.card = Rect(layout.content_clip.left, top,
                              layout.content_clip.left + card_width, top + height);
             const float right = card.card.right - 14.0f;
-            card.eject_button =
-                Rect(right - kEjectWidth, card.card.top + 8.0f, right,
-                     card.card.top + kCardHeaderHeight - 8.0f);
+            card.eject_button = {};
+            if (!device.app_disk) {
+                card.eject_button =
+                    Rect(right - kEjectWidth, card.card.top + 8.0f, right,
+                         card.card.top + kCardHeaderHeight - 8.0f);
+            }
             for (std::size_t i = 0; i < device.partitions.size(); ++i) {
                 const float row_top =
                     card.card.top + kCardHeaderHeight +
@@ -408,10 +412,13 @@ void MainView::PaintDeviceCard(ID2D1RenderTarget* target,
                        0.92f);
     }
 
+    // 本程序所在设备不允许弹出，没有按钮时标题占用整行。
+    const float title_right =
+        device.app_disk ? card.card.right - 14.0f : card.eject_button.left - 10.0f;
     DrawTextTrim(
         dwrite_, target, brush, device.title, fonts_->card_name,
-        Rect(tile.right + 12.0f, card.card.top + 8.0f,
-             card.eject_button.left - 10.0f, card.card.top + 31.0f),
+        Rect(tile.right + 12.0f, card.card.top + 8.0f, title_right,
+             card.card.top + 31.0f),
         palette_.text_primary);
 
     std::wstring subtitle =
@@ -421,59 +428,62 @@ void MainView::PaintDeviceCard(ID2D1RenderTarget* target,
                     text::FormatBytes(device.total, model_.capacity_base);
     }
     DrawText(target, brush, subtitle, fonts_->meta,
-             Rect(tile.right + 12.0f, card.card.top + 32.0f,
-                  card.eject_button.left - 10.0f, card.card.top + 50.0f),
+             Rect(tile.right + 12.0f, card.card.top + 32.0f, title_right,
+                  card.card.top + 50.0f),
              palette_.text_secondary);
 
-    const bool ejecting = model_.ejecting_disk == device.disk_number;
-    // 有占用、正在等待用户解除时用危险态提示，避免与普通次要按钮混淆。
-    const bool danger = !ejecting && model_.busy_disk == device.disk_number;
-    const bool pressed = !ejecting && pressed_.kind == HitKind::Eject &&
-                         pressed_.device == static_cast<int>(index);
-    const float eject_hover = ejecting ? 0.0f : HoverEject(device.disk_number);
+    // 本程序所在设备不提供安全弹出按钮。
+    if (!device.app_disk) {
+        const bool ejecting = model_.ejecting_disk == device.disk_number;
+        // 有占用、正在等待用户解除时用危险态提示，避免与普通次要按钮混淆。
+        const bool danger = !ejecting && model_.busy_disk == device.disk_number;
+        const bool pressed = !ejecting && pressed_.kind == HitKind::Eject &&
+                             pressed_.device == static_cast<int>(index);
+        const float eject_hover = ejecting ? 0.0f : HoverEject(device.disk_number);
 
-    const D2D1_RECT_F& slot = card.eject_button;
-    const float center_y = (slot.top + slot.bottom) * 0.5f;
-    const D2D1_RECT_F button =
-        Rect(slot.left, center_y - 15.0f, slot.right, center_y + 15.0f);
+        const D2D1_RECT_F& slot = card.eject_button;
+        const float center_y = (slot.top + slot.bottom) * 0.5f;
+        const D2D1_RECT_F button =
+            Rect(slot.left, center_y - 15.0f, slot.right, center_y + 15.0f);
 
-    D2D1_COLOR_F button_fill = palette_.secondary_button;
-    D2D1_COLOR_F border = WithAlpha(palette_.text_primary, 0.07f);
-    D2D1_COLOR_F content = palette_.secondary_text;
-    if (ejecting) {
-        button_fill = WithAlpha(palette_.secondary_button, 0.5f);
-        border = WithAlpha(palette_.text_primary, 0.04f);
-        content = WithAlpha(palette_.text_secondary, 0.6f);
-    } else if (danger) {
-        button_fill = WithAlpha(palette_.danger, 0.10f + 0.08f * eject_hover);
-        border = WithAlpha(palette_.danger, 0.30f + 0.12f * eject_hover);
-        content = palette_.danger;
-    } else {
-        // 悬停填充改为两种不透明色之间的插值：终点仍是“强调色以 14%
-        // 叠在卡片上”的原有观感，起点是基础按钮色。淡出时只会沿这条线
-        // 单调回落，不会先透出白色卡片背景再跳回基础色。
-        const float accent_amount = pressed ? 0.20f : 0.14f;
-        const D2D1_COLOR_F hovered_fill =
-            MixColor(palette_.card, palette_.accent, accent_amount);
-        button_fill = MixColor(palette_.secondary_button, hovered_fill,
+        D2D1_COLOR_F button_fill = palette_.secondary_button;
+        D2D1_COLOR_F border = WithAlpha(palette_.text_primary, 0.07f);
+        D2D1_COLOR_F content = palette_.secondary_text;
+        if (ejecting) {
+            button_fill = WithAlpha(palette_.secondary_button, 0.5f);
+            border = WithAlpha(palette_.text_primary, 0.04f);
+            content = WithAlpha(palette_.text_secondary, 0.6f);
+        } else if (danger) {
+            button_fill = WithAlpha(palette_.danger, 0.10f + 0.08f * eject_hover);
+            border = WithAlpha(palette_.danger, 0.30f + 0.12f * eject_hover);
+            content = palette_.danger;
+        } else {
+            // 悬停填充改为两种不透明色之间的插值：终点仍是“强调色以 14%
+            // 叠在卡片上”的原有观感，起点是基础按钮色。淡出时只会沿这条线
+            // 单调回落，不会先透出白色卡片背景再跳回基础色。
+            const float accent_amount = pressed ? 0.20f : 0.14f;
+            const D2D1_COLOR_F hovered_fill =
+                MixColor(palette_.card, palette_.accent, accent_amount);
+            button_fill = MixColor(palette_.secondary_button, hovered_fill,
+                                   pressed ? 1.0f : eject_hover);
+            border = WithAlpha(palette_.text_primary, 0.07f + 0.16f * eject_hover);
+            content = MixColor(palette_.secondary_text, palette_.accent,
                                pressed ? 1.0f : eject_hover);
-        border = WithAlpha(palette_.text_primary, 0.07f + 0.16f * eject_hover);
-        content = MixColor(palette_.secondary_text, palette_.accent,
-                           pressed ? 1.0f : eject_hover);
-    }
+        }
 
-    FillRound(target, brush, button, 8.0f, button_fill);
-    StrokeRound(target, brush, button, 8.0f, border, 1.0f);
+        FillRound(target, brush, button, 8.0f, button_fill);
+        StrokeRound(target, brush, button, 8.0f, border, 1.0f);
 
-    if (ejecting) {
-        DrawText(target, brush, L"正在弹出…", fonts_->button, button, content);
-    } else {
-        DrawEjectGlyph(target, brush, button.left + 16.0f, center_y - 1.0f,
-                       11.0f, WithAlpha(content, 0.88f));
-        DrawText(target, brush, L"安全弹出", fonts_->button,
-                 Rect(button.left + 25.0f, button.top, button.right - 6.0f,
-                      button.bottom),
-                 content);
+        if (ejecting) {
+            DrawText(target, brush, L"正在弹出…", fonts_->button, button, content);
+        } else {
+            DrawEjectGlyph(target, brush, button.left + 16.0f, center_y - 1.0f,
+                           11.0f, WithAlpha(content, 0.88f));
+            DrawText(target, brush, L"安全弹出", fonts_->button,
+                     Rect(button.left + 25.0f, button.top, button.right - 6.0f,
+                          button.bottom),
+                     content);
+        }
     }
 
     const float header_bottom =
@@ -1045,69 +1055,61 @@ bool MainView::OverPanel(float x, float y) const {
 }
 
 // ---------------------------------------------------------------------------
-// 指针交互（鼠标与触摸共用）
+// 鼠标交互
 // ---------------------------------------------------------------------------
 
-ViewAction MainView::OnPointerDown(float x, float y, PointerSource source) {
+ViewAction MainView::OnMouseDown(float x, float y) {
     ViewAction action;
-    if (interaction_ != Interaction::None) return action;
+    if (dragging_window_ || scroll_dragging_) return action;
 
     const Hit hit = HitTest(x, y);
     if (hit.kind == HitKind::ScrollBar) {
+        scroll_dragging_ = true;
+        scroll_pressed_ = true;
         pressed_ = hit;
-        BeginScrollDrag(y);
+        const D2D1_RECT_F thumb = ScrollThumbRect();
+        if (y < thumb.top || y > thumb.bottom) {
+            const float track_height =
+                layout_.content_clip.bottom - layout_.content_clip.top;
+            const float thumb_height = ScrollThumbHeight();
+            const float travel = std::max(1.0f, track_height - thumb_height);
+            float progress =
+                (y - layout_.content_clip.top - thumb_height * 0.5f) / travel;
+            progress = std::min(std::max(progress, 0.0f), 1.0f);
+            SetScrollTarget(progress * layout_.scroll_max);
+        }
+        scroll_drag_start_y_ = y;
+        scroll_drag_start_target_ = scroll_target_;
         if (hwnd_) SetCapture(hwnd_);
         return action;
     }
 
     if (hit.kind != HitKind::None) {
         pressed_ = hit;
-        interaction_ = Interaction::Pressed;
-    } else if (source == PointerSource::Mouse &&
-               model_.dialog == DialogKind::None && hwnd_ &&
-               y >= layout_.panel.top &&
-               y <= layout_.panel.top + kHeaderHeight &&
-               x >= layout_.panel.left && x <= layout_.panel.right) {
-        // 只允许鼠标拖动窗口；触摸拖动留给内容滚动。
-        interaction_ = Interaction::WindowDrag;
-        SetCapture(hwnd_);
-        GetCursorPos(&drag_cursor_start_);
-        GetWindowRect(hwnd_, &drag_window_start_);
-        return action;
-    }
-
-    if (source == PointerSource::Touch) {
-        if (model_.dialog == DialogKind::None && layout_.scrolling &&
-            y >= layout_.content_top &&
-            Contains(layout_.content_clip, x, y)) {
-            // 内容区先作为拖动候选，pressed_ 保留下来供轻点判定；
-            // 移动超过阈值时再清掉它。
-            interaction_ = Interaction::Pan;
-            pan_started_ = false;
-            press_y_ = y;
-            press_scroll_ = scroll_target_;
-        }
-        // 触摸会话由窗口捕获，保证抬手消息一定回到这里。
         if (hwnd_) SetCapture(hwnd_);
         return action;
     }
 
-    if (interaction_ == Interaction::Pressed && hwnd_) SetCapture(hwnd_);
+    if (model_.dialog == DialogKind::None && hwnd_ &&
+        y >= layout_.panel.top && y <= layout_.panel.top + kHeaderHeight &&
+        x >= layout_.panel.left && x <= layout_.panel.right) {
+        dragging_window_ = true;
+        SetCapture(hwnd_);
+        GetCursorPos(&drag_cursor_start_);
+        GetWindowRect(hwnd_, &drag_window_start_);
+    }
     return action;
 }
 
-ViewAction MainView::OnPointerMove(float x, float y, PointerSource source) {
+ViewAction MainView::OnMouseMove(float x, float y) {
     ViewAction action;
-    if (source == PointerSource::Mouse) {
-        if (hwnd_) {
-            POINT cursor = {static_cast<LONG>(std::lround(x * scale_)),
-                            static_cast<LONG>(std::lround(y * scale_))};
-            if (ClientToScreen(hwnd_, &cursor)) pointer_screen_ = cursor;
-        }
-        pointer_inside_ = true;
+    if (hwnd_) {
+        POINT cursor = {static_cast<LONG>(std::lround(x * scale_)),
+                        static_cast<LONG>(std::lround(y * scale_))};
+        if (ClientToScreen(hwnd_, &cursor)) pointer_screen_ = cursor;
     }
-
-    if (interaction_ == Interaction::ScrollDrag) {
+    pointer_inside_ = true;
+    if (scroll_dragging_) {
         const float track_height =
             layout_.content_clip.bottom - layout_.content_clip.top;
         const float thumb_height = ScrollThumbHeight();
@@ -1119,7 +1121,7 @@ ViewAction MainView::OnPointerMove(float x, float y, PointerSource source) {
         return action;
     }
 
-    if (interaction_ == Interaction::WindowDrag) {
+    if (dragging_window_) {
         POINT cursor = {};
         GetCursorPos(&cursor);
         int new_x =
@@ -1140,24 +1142,6 @@ ViewAction MainView::OnPointerMove(float x, float y, PointerSource source) {
         return action;
     }
 
-    if (interaction_ == Interaction::Pan) {
-        // 手指直接拖动内容：不做缓动，保证跟手。
-        const float delta = press_y_ - y;
-        if (!pan_started_ && std::fabs(delta) > 4.0f) {
-            pan_started_ = true;
-            pressed_ = Hit{};
-            scroll_hover_ = false;
-        }
-        if (pan_started_) {
-            scroll_target_ = std::min(std::max(press_scroll_ + delta, 0.0f),
-                                      layout_.scroll_max);
-            scroll_y_ = scroll_target_;
-        }
-        return action;
-    }
-
-    if (source == PointerSource::Touch) return action;
-
     const bool over_bar =
         layout_.scrolling && Contains(layout_.scroll_bar, x, y);
     if (over_bar != scroll_hover_) scroll_hover_ = over_bar;
@@ -1165,35 +1149,27 @@ ViewAction MainView::OnPointerMove(float x, float y, PointerSource source) {
     return action;
 }
 
-ViewAction MainView::OnPointerUp(float x, float y, PointerSource source) {
+ViewAction MainView::OnMouseUp(float x, float y) {
     ViewAction action;
-    const Interaction state = interaction_;
-    const Hit pressed = pressed_;
-    const bool panning = pan_started_;
-    interaction_ = Interaction::None;
-    pan_started_ = false;
-    pressed_ = Hit{};
-
-    // 判定使用抬手前的快照；ReleaseCapture 触发的 WM_CAPTURECHANGED
-    // 会再次清理交互状态，不能放在判定之前。
-    if (state == Interaction::ScrollDrag) {
+    if (scroll_dragging_) {
+        scroll_dragging_ = false;
+        scroll_pressed_ = false;
+        // 松手后不再保持加粗，让动画平滑变细；鼠标再移到条上会重新触发。
+        scroll_hover_ = false;
+        pressed_ = Hit{};
         if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
         return action;
     }
-    if (state == Interaction::WindowDrag) {
-        if (source == PointerSource::Mouse) action.kind = ActionKind::DragEnded;
+    if (dragging_window_) {
+        dragging_window_ = false;
         if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
-        return action;
-    }
-    if (state == Interaction::Pan && panning) {
-        if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
+        action.kind = ActionKind::DragEnded;
         return action;
     }
 
-    // 轻点：鼠标与触摸走同一套命中判定。
     const Hit hit = HitTest(x, y);
-    if (hit.kind == pressed.kind && hit.device == pressed.device &&
-        hit.partition == pressed.partition) {
+    if (hit.kind == pressed_.kind && hit.device == pressed_.device &&
+        hit.partition == pressed_.partition) {
         switch (hit.kind) {
             case HitKind::Close:
                 action.kind = ActionKind::Close;
@@ -1238,6 +1214,8 @@ ViewAction MainView::OnPointerUp(float x, float y, PointerSource source) {
                 break;
         }
     }
+    pressed_ = Hit{};
+    scroll_pressed_ = false;
     if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
     return action;
 }
@@ -1245,6 +1223,7 @@ ViewAction MainView::OnPointerUp(float x, float y, PointerSource source) {
 void MainView::OnMouseLeave() {
     pointer_inside_ = false;
     scroll_hover_ = false;
+    if (!scroll_dragging_) scroll_pressed_ = false;
     SetHover(Hit{});
 }
 
@@ -1263,27 +1242,78 @@ bool MainView::OnWheel(float delta) {
 
 void MainView::CancelInteraction() {
     if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
-    interaction_ = Interaction::None;
-    pan_started_ = false;
+    dragging_window_ = false;
+    scroll_dragging_ = false;
     pressed_ = Hit{};
 }
 
-void MainView::BeginScrollDrag(float y) {
-    interaction_ = Interaction::ScrollDrag;
-    pan_started_ = false;
-    const D2D1_RECT_F thumb = ScrollThumbRect();
-    if (y < thumb.top || y > thumb.bottom) {
-        const float track_height =
-            layout_.content_clip.bottom - layout_.content_clip.top;
-        const float thumb_height = ScrollThumbHeight();
-        const float travel = std::max(1.0f, track_height - thumb_height);
-        float progress =
-            (y - layout_.content_clip.top - thumb_height * 0.5f) / travel;
-        progress = std::min(std::max(progress, 0.0f), 1.0f);
-        SetScrollTarget(progress * layout_.scroll_max);
+bool MainView::CanPanAt(float x, float y) const {
+    if (model_.dialog != DialogKind::None) return false;
+    if (!layout_.scrolling) return false;
+    // 滚动条与按钮有自己的鼠标行为，手势不从这些区域接管。
+    return HitTest(x, y).kind == HitKind::None;
+}
+
+void MainView::PanBy(float delta) {
+    if (!layout_.scrolling) return;
+    const float value =
+        std::min(std::max(scroll_y_ + delta, 0.0f), layout_.scroll_max);
+    scroll_y_ = value;
+    scroll_target_ = value;
+}
+
+void MainView::CancelPress() { pressed_ = Hit{}; }
+
+bool MainView::IsScrollBarPoint(float x, float y) const {
+    return layout_.scrolling && Contains(layout_.scroll_bar, x, y);
+}
+
+bool MainView::BeginScrollGesture(float x, float y) {
+    if (!layout_.scrolling || model_.dialog != DialogKind::None) return false;
+    if (!Contains(layout_.scroll_bar, x, y)) return false;
+    if (!scroll_dragging_) {
+        // 鼠标按下已经开始的拖动不再跳位，避免同一次按下跳两次。
+        const D2D1_RECT_F thumb = ScrollThumbRect();
+        if (y < thumb.top || y > thumb.bottom) {
+            const float track_height =
+                layout_.content_clip.bottom - layout_.content_clip.top;
+            const float thumb_height = ScrollThumbHeight();
+            const float travel = std::max(1.0f, track_height - thumb_height);
+            float progress =
+                (y - layout_.content_clip.top - thumb_height * 0.5f) / travel;
+            progress = std::min(std::max(progress, 0.0f), 1.0f);
+            scroll_target_ = progress * layout_.scroll_max;
+        }
+        scroll_drag_start_y_ = y;
+        scroll_drag_start_target_ = scroll_target_;
     }
-    scroll_drag_start_y_ = y;
-    scroll_drag_start_target_ = scroll_target_;
+    scroll_dragging_ = true;
+    scroll_pressed_ = true;
+    scroll_hover_ = true;
+    return true;
+}
+
+void MainView::DragScrollTo(float y) {
+    if (!scroll_dragging_) return;
+    const float track_height =
+        layout_.content_clip.bottom - layout_.content_clip.top;
+    const float thumb_height = ScrollThumbHeight();
+    const float travel = std::max(1.0f, track_height - thumb_height);
+    const float ratio = travel > 0.0f ? layout_.scroll_max / travel : 0.0f;
+    SetScrollTarget(scroll_drag_start_target_ +
+                    (y - scroll_drag_start_y_) * ratio);
+}
+
+void MainView::EndScrollGesture() {
+    if (!scroll_dragging_) {
+        scroll_pressed_ = false;
+        return;
+    }
+    scroll_dragging_ = false;
+    scroll_pressed_ = false;
+    scroll_hover_ = false;
+    pressed_ = Hit{};
+    if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,10 +1328,11 @@ bool MainView::Tick() {
     more |= Ease(busy_scroll_, busy_scroll_target_, 0.22f, 0.35f);
     more |= Ease(toast_opacity_, toast_target_, 0.22f, 0.01f);
     more |= Ease(scroll_grow_,
-                 (scroll_hover_ || interaction_ == Interaction::ScrollDrag)
+                 (scroll_hover_ || scroll_dragging_ || scroll_pressed_)
                      ? 1.0f
                      : 0.0f,
-                 0.30f, 0.008f);
+                 0.30f,
+                 0.008f);
 
     const auto* devices = model_.devices.get();
     for (auto it = hover_eject_.begin(); it != hover_eject_.end();) {
@@ -1381,8 +1412,7 @@ bool MainView::Animating() const {
     if (std::fabs(busy_scroll_ - busy_scroll_target_) > 0.35f) return true;
     if (std::fabs(toast_opacity_ - toast_target_) > 0.01f) return true;
     const float scroll_goal =
-        (scroll_hover_ || interaction_ == Interaction::ScrollDrag) ? 1.0f
-                                                                   : 0.0f;
+        (scroll_hover_ || scroll_dragging_ || scroll_pressed_) ? 1.0f : 0.0f;
     if (std::fabs(scroll_grow_ - scroll_goal) > 0.008f) return true;
     for (const auto& item : hover_eject_) {
         if (item.second > 0.008f) return true;

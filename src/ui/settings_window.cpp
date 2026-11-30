@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ui/draw.h"
+#include "ui/gesture.h"
 
 namespace usb::ui {
 namespace {
@@ -31,6 +32,9 @@ constexpr float kChoiceWidth = 132.0f;
 constexpr float kChoiceHeight = 27.0f;
 constexpr float kShortcutWidth = 160.0f;
 constexpr float kHintRowHeight = 26.0f;
+// 滚动条加粗/变细的动画定时器（与主窗口的过渡观感一致）。
+constexpr UINT_PTR kTimerScrollGrow = 1;
+constexpr UINT kScrollGrowIntervalMs = 15;
 
 // 命中区域只覆盖控件本身；仅把高度补到至少 28dip，保证触摸可点。
 D2D1_RECT_F ControlHitRect(const D2D1_RECT_F& rect) {
@@ -60,6 +64,7 @@ enum Row {
     RowCloseAction,
     RowEmptyHide,
     RowEdgeCollapse,
+    RowFullscreenHide,
     RowMainHeight,
     RowRefresh,
     RowHiddenPartitions,
@@ -196,6 +201,7 @@ constexpr RowSpec kRows[kRowCount] = {
     {L"关闭按钮的功能", false},
     {L"未插入 U 盘时自动隐藏", false},
     {L"靠边时隐藏到悬浮窗", true},
+    {L"全屏应用时自动隐藏", true},
     {L"主界面最大高度", false},
     {L"数据刷新间隔", false},
     {L"显示无盘符分区", true},
@@ -212,10 +218,9 @@ const Option kPositions[] = {
 };
 const Option kCapacities[] = {{L"1024 进制", 1024}, {L"1000 进制", 1000}};
 const Option kCloseActions[] = {{L"退出程序", 0}, {L"隐藏窗口", 1}};
-const Option kEmptyHide[] = {{L"不隐藏", 0},   {L"立即隐藏", -1}, {L"1 秒", 1},
-                             {L"3 秒", 3},    {L"10 秒", 10},
-                             {L"20 秒", 20},  {L"30 秒", 30},
-                             {L"60 秒", 60}};
+const Option kEmptyHide[] = {
+    {L"不隐藏", 0},     {L"立即隐藏", -1}, {L"1 秒", 1},   {L"3 秒", 3},
+    {L"10 秒", 10},     {L"20 秒", 20},    {L"30 秒", 30}, {L"60 秒", 60}};
 const Option kMainHeights[] = {
     {L"40 %", 40}, {L"50 %", 50}, {L"60 %", 60}, {L"70 %", 70},
     {L"80 %", 80}, {L"90 %", 90}, {L"100 %", 100},
@@ -256,6 +261,8 @@ bool RowToggleValue(const Settings& settings, int row) {
             return settings.top_most;
         case RowEdgeCollapse:
             return settings.edge_collapse;
+        case RowFullscreenHide:
+            return settings.hide_fullscreen;
         case RowAutoCheckUpdates:
             return settings.auto_check_updates;
         case RowHiddenPartitions:
@@ -435,7 +442,8 @@ class ChoicePopup {
 public:
     int Show(HINSTANCE instance, HWND owner, const D2D1_RECT_F& anchor,
              float min_width, const std::vector<std::wstring>& items,
-             int selected, const Palette& palette, float scale) {
+             int selected, const Palette& palette, float scale,
+             const std::function<bool(POINT*)>& poll_outside = {}) {
         if (!owner || items.empty()) return -1;
         palette_ = palette;
         scale_ = scale > 0.0f ? scale : 1.0f;
@@ -517,6 +525,17 @@ public:
                 DispatchMessageW(&message);
             }
             if (done_) break;
+
+            // 窗口收到“外面”的按下消息时立即关闭：消息驱动比轮询按键状态
+            // 可靠，快速轻点不会落在两次轮询之间被漏掉。
+            POINT pressed = {};
+            if (poll_outside && poll_outside(&pressed)) {
+                outside_click_ = true;
+                outside_left_ = true;
+                outside_point_ = pressed;
+                Finish(-1);
+                break;
+            }
 
             // 每次循环都检查，而不是只在等待超时时检查：触摸输入会持续产生
             // WM_POINTERUPDATE（约 8ms 一条），按下期间等待几乎不会超时，
@@ -764,12 +783,6 @@ bool SettingsWindow::Open(HINSTANCE instance, HWND owner, ID2D1Factory* d2d,
         close_hover_ = false;
         clear_hover_ = false;
         capturing_hotkey_ = false;
-        scroll_hover_ = false;
-        scroll_dragging_ = false;
-        pointer_target_ = PointerTarget::None;
-        pointer_pan_candidate_ = false;
-        pointer_panning_ = false;
-        touch_contact_active_ = false;
         ShowWindow(hwnd_, SW_SHOW);
         RaiseToFront();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -821,8 +834,8 @@ bool SettingsWindow::Open(HINSTANCE instance, HWND owner, ID2D1Factory* d2d,
                             WS_POPUP, left, top, width, height, nullptr, nullptr,
                             instance, this);
     if (!hwnd_) return false;
-    // 注册触摸：滚动条与内容区都支持手指拖动。
-    RegisterTouchWindow(hwnd_, 0);
+    ui::EnableVerticalPanGesture(hwnd_);
+    pan_active_ = false;
 
     const int radius = static_cast<int>(std::lround(16.0f * scale_));
     SetWindowRgn(hwnd_, CreateRoundRectRgn(0, 0, width + 1, height + 1, radius,
@@ -977,16 +990,22 @@ void SettingsWindow::Paint() {
     target_->PopAxisAlignedClip();
 
     if (scroll_max_ > 0.5f) {
-        const bool active = scroll_hover_ || scroll_dragging_;
-        const D2D1_RECT_F track = ScrollTrackRect();
-        const float radius = (track.right - track.left) * 0.5f;
-        FillRound(target_, brush, track, radius,
-                  WithAlpha(palette_.text_primary,
-                            active ? 0.16f : 0.10f));
+        const float width = 3.0f + 5.0f * scroll_grow_;
+        const D2D1_RECT_F bar = ScrollBarRect();
         const D2D1_RECT_F thumb = ScrollThumbRect();
-        FillRound(target_, brush, thumb, radius,
+        const float center_x = (bar.left + bar.right) * 0.5f;
+        FillRound(target_, brush,
+                  Rect(center_x - width * 0.5f, bar.top,
+                       center_x + width * 0.5f, bar.bottom),
+                  width * 0.5f,
                   WithAlpha(palette_.text_primary,
-                            active ? 0.54f : 0.32f));
+                            0.10f + 0.06f * scroll_grow_));
+        FillRound(target_, brush,
+                  Rect(center_x - width * 0.5f, thumb.top,
+                       center_x + width * 0.5f, thumb.bottom),
+                  width * 0.5f,
+                  WithAlpha(palette_.text_primary,
+                            0.32f + 0.20f * scroll_grow_));
     }
 
     DrawText(target_, brush, L"设置会自动保存到 config.ini", fonts_->meta,
@@ -1308,6 +1327,89 @@ D2D1_RECT_F SettingsWindow::CloseRect() const {
     return Rect(kWidth - kSidePad - 28.0f, 12.0f, kWidth - kSidePad, 40.0f);
 }
 
+D2D1_RECT_F SettingsWindow::ScrollBarRect() const {
+    if (scroll_max_ <= 0.5f) return {};
+    const float center_x = kWidth - kSidePad - 8.0f;
+    const float top = kCardTop + 10.0f;
+    const float bottom = view_height_ - kFooterHeight + 4.0f - 10.0f;
+    // 命中区比可见滚动条宽，便于手指按住；绘制仍按 3~8 DIP 居中。
+    return Rect(center_x - 8.0f, top, center_x + 8.0f, bottom);
+}
+
+D2D1_RECT_F SettingsWindow::ScrollThumbRect() const {
+    const D2D1_RECT_F bar = ScrollBarRect();
+    if (bar.right <= bar.left) return {};
+    const float track_height = bar.bottom - bar.top;
+    const float visible =
+        (view_height_ - kFooterHeight + 4.0f) - kCardTop - 2.0f;
+    const float content = visible + scroll_max_;
+    const float thumb_height =
+        std::max(24.0f, track_height * visible / std::max(content, 1.0f));
+    float progress = scroll_max_ > 0.0f ? scroll_ / scroll_max_ : 0.0f;
+    progress = std::min(std::max(progress, 0.0f), 1.0f);
+    const float center_x = (bar.left + bar.right) * 0.5f;
+    const float top = bar.top + (track_height - thumb_height) * progress;
+    return Rect(center_x - 1.5f, top, center_x + 1.5f, top + thumb_height);
+}
+
+void SettingsWindow::BeginScrollDrag(float y) {
+    if (!scroll_dragging_) {
+        const D2D1_RECT_F bar = ScrollBarRect();
+        const D2D1_RECT_F thumb = ScrollThumbRect();
+        if (y < thumb.top || y > thumb.bottom) {
+            const float thumb_height = thumb.bottom - thumb.top;
+            const float travel = std::max(1.0f, (bar.bottom - bar.top) -
+                                                    thumb_height);
+            float progress = (y - bar.top - thumb_height * 0.5f) / travel;
+            progress = std::min(std::max(progress, 0.0f), 1.0f);
+            SetScroll(progress * scroll_max_);
+        }
+        scroll_drag_start_y_ = y;
+        scroll_drag_start_scroll_ = scroll_;
+    }
+    scroll_dragging_ = true;
+    scroll_pressed_ = true;
+    scroll_hover_ = true;
+    UpdateScrollGrow();
+    if (hwnd_ && GetCapture() != hwnd_) SetCapture(hwnd_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void SettingsWindow::DragScrollTo(float y) {
+    if (!scroll_dragging_) return;
+    const D2D1_RECT_F bar = ScrollBarRect();
+    const D2D1_RECT_F thumb = ScrollThumbRect();
+    const float travel =
+        std::max(1.0f, (bar.bottom - bar.top) - (thumb.bottom - thumb.top));
+    const float ratio = travel > 0.0f ? scroll_max_ / travel : 0.0f;
+    SetScroll(scroll_drag_start_scroll_ + (y - scroll_drag_start_y_) * ratio);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void SettingsWindow::UpdateScrollGrow() {
+    const bool active = scroll_hover_ || scroll_pressed_ || scroll_dragging_;
+    const float target = active ? 1.0f : 0.0f;
+    if (std::fabs(scroll_grow_ - target) <= 0.01f) {
+        scroll_grow_ = target;
+        return;
+    }
+    if (hwnd_) SetTimer(hwnd_, kTimerScrollGrow, kScrollGrowIntervalMs, nullptr);
+}
+
+void SettingsWindow::EndScrollDrag() {
+    if (scroll_dragging_ && hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
+    if (!scroll_dragging_ && !scroll_pressed_ &&
+        std::fabs(scroll_grow_) <= 0.01f) {
+        return;
+    }
+    scroll_dragging_ = false;
+    scroll_pressed_ = false;
+    // 松手后不再保持加粗，让动画平滑变细；鼠标再移到条上会重新触发。
+    scroll_hover_ = false;
+    UpdateScrollGrow();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 int SettingsWindow::HitRow(float x, float y) const {
     if (x < kSidePad || x > kWidth - kSidePad) return -1;
     if (y < kCardTop || y > view_height_ - kFooterHeight + 4.0f) return -1;
@@ -1334,6 +1436,8 @@ void SettingsWindow::ToggleRow(int row) {
         settings_.top_most = !settings_.top_most;
     } else if (row == RowEdgeCollapse) {
         settings_.edge_collapse = !settings_.edge_collapse;
+    } else if (row == RowFullscreenHide) {
+        settings_.hide_fullscreen = !settings_.hide_fullscreen;
     } else if (row == RowAutoCheckUpdates) {
         settings_.auto_check_updates = !settings_.auto_check_updates;
     } else if (row == RowHiddenPartitions) {
@@ -1372,10 +1476,17 @@ void SettingsWindow::ChooseRow(int row) {
     ChoicePopup popup;
     menu_open_ = true;
     open_row_ = row;
+    menu_press_seen_ = false;
     InvalidateRect(hwnd_, nullptr, FALSE);
     UpdateWindow(hwnd_);
+    const auto poll_outside = [this](POINT* point) {
+        if (!menu_press_seen_) return false;
+        *point = menu_press_point_;
+        return true;
+    };
     const int index = popup.Show(instance_, hwnd_, ChoiceRect(row),
-                                 kChoiceWidth, items, current, palette_, scale_);
+                                 kChoiceWidth, items, current, palette_, scale_,
+                                 poll_outside);
     open_row_ = -1;
     menu_open_ = false;
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1453,330 +1564,6 @@ void SettingsWindow::SetScroll(float value) {
 }
 
 // ---------------------------------------------------------------------------
-// 滚动条：鼠标与触摸共用同一套几何和拖动逻辑
-// ---------------------------------------------------------------------------
-
-float SettingsWindow::ScrollBarCenterX() const {
-    // 与主窗口一致：滚动条中心距面板右边缘 7 DIP。
-    return kWidth - kSidePad - 7.0f;
-}
-
-float SettingsWindow::ScrollTrackTop() const { return kCardTop + 10.0f; }
-
-float SettingsWindow::ScrollTrackBottom() const {
-    return (view_height_ - kFooterHeight + 4.0f) - 10.0f;
-}
-
-D2D1_RECT_F SettingsWindow::ScrollTrackRect() const {
-    const bool active = scroll_hover_ || scroll_dragging_;
-    const float width = active ? 7.0f : 3.0f;
-    const float center = ScrollBarCenterX();
-    return Rect(center - width * 0.5f, ScrollTrackTop(), center + width * 0.5f,
-                ScrollTrackBottom());
-}
-
-float SettingsWindow::ScrollThumbHeight() const {
-    const float track_height = ScrollTrackBottom() - ScrollTrackTop();
-    const float visible = (view_height_ - kFooterHeight + 4.0f - 1.0f) -
-                          (kCardTop + 1.0f);
-    const float content = visible + scroll_max_;
-    return std::max(28.0f,
-                    track_height * visible / std::max(content, 1.0f));
-}
-
-D2D1_RECT_F SettingsWindow::ScrollThumbRect() const {
-    const D2D1_RECT_F track = ScrollTrackRect();
-    const float thumb_height = ScrollThumbHeight();
-    float progress = scroll_max_ > 0.0f ? scroll_ / scroll_max_ : 0.0f;
-    progress = std::min(std::max(progress, 0.0f), 1.0f);
-    const float top =
-        track.top + (track.bottom - track.top - thumb_height) * progress;
-    return Rect(track.left, top, track.right, top + thumb_height);
-}
-
-D2D1_RECT_F SettingsWindow::ScrollBarHitRect() const {
-    const float center = ScrollBarCenterX();
-    return Rect(center - 8.0f, ScrollTrackTop(), center + 8.0f,
-                ScrollTrackBottom());
-}
-
-void SettingsWindow::BeginScrollDrag(float y) {
-    scroll_dragging_ = true;
-    const D2D1_RECT_F thumb = ScrollThumbRect();
-    if (y < thumb.top || y > thumb.bottom) {
-        const float track_height = ScrollTrackBottom() - ScrollTrackTop();
-        const float thumb_height = ScrollThumbHeight();
-        const float travel = std::max(1.0f, track_height - thumb_height);
-        float progress =
-            (y - ScrollTrackTop() - thumb_height * 0.5f) / travel;
-        progress = std::min(std::max(progress, 0.0f), 1.0f);
-        SetScroll(progress * scroll_max_);
-    }
-    scroll_drag_start_y_ = y;
-    scroll_drag_start_scroll_ = scroll_;
-}
-
-void SettingsWindow::UpdateScrollDrag(float y) {
-    const float track_height = ScrollTrackBottom() - ScrollTrackTop();
-    const float thumb_height = ScrollThumbHeight();
-    const float travel = std::max(1.0f, track_height - thumb_height);
-    const float ratio = scroll_max_ > 0.0f ? scroll_max_ / travel : 0.0f;
-    SetScroll(scroll_drag_start_scroll_ + (y - scroll_drag_start_y_) * ratio);
-}
-
-// ---------------------------------------------------------------------------
-// 触摸：内容区上下拖动滚动，滚动条区域直接拖动滑块
-// ---------------------------------------------------------------------------
-
-void SettingsWindow::HandleTouch(UINT count, HTOUCHINPUT handle) {
-    if (count == 0 || !handle) return;
-    std::vector<TOUCHINPUT> inputs(count);
-    if (!GetTouchInputInfo(handle, count, inputs.data(), sizeof(TOUCHINPUT))) {
-        return;
-    }
-    for (const TOUCHINPUT& input : inputs) {
-        // TOUCHINPUT 坐标是物理屏幕的百分之一像素。
-        POINT point = {static_cast<LONG>(input.x / 100),
-                       static_cast<LONG>(input.y / 100)};
-        ScreenToClient(hwnd_, &point);
-        const float x = point.x / scale_;
-        const float y = point.y / scale_;
-        if ((input.dwFlags & TOUCHEVENTF_DOWN) != 0) {
-            if (touch_contact_active_) continue;
-            touch_contact_active_ = true;
-            touch_contact_id_ = input.dwID;
-            OnPointerDown(x, y, PointerSource::Touch);
-        } else if ((input.dwFlags & TOUCHEVENTF_MOVE) != 0) {
-            if (!touch_contact_active_ || input.dwID != touch_contact_id_) {
-                continue;
-            }
-            OnPointerMove(x, y, PointerSource::Touch);
-        } else if ((input.dwFlags & TOUCHEVENTF_UP) != 0) {
-            if (!touch_contact_active_ || input.dwID != touch_contact_id_) {
-                continue;
-            }
-            touch_contact_active_ = false;
-            OnPointerUp(x, y, PointerSource::Touch);
-        }
-    }
-    CloseTouchInputHandle(handle);
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-void SettingsWindow::OnPointerDown(float x, float y, PointerSource source) {
-    if (menu_open_ || scroll_dragging_ || dragging_ ||
-        pointer_target_ != PointerTarget::None) {
-        return;
-    }
-    CancelHotkeyCaptureAt(x, y);
-
-    if (Contains(CloseRect(), x, y)) {
-        // 关闭动作留到抬手，避免误触。
-        pointer_target_ = PointerTarget::Close;
-        if (hwnd_) SetCapture(hwnd_);
-        return;
-    }
-    // 只有鼠标拖动标题栏移动窗口；触摸标题栏不参与拖动。
-    if (source == PointerSource::Mouse && y < kHeaderHeight) {
-        dragging_ = true;
-        if (hwnd_) SetCapture(hwnd_);
-        GetCursorPos(&drag_cursor_start_);
-        GetWindowRect(hwnd_, &drag_window_start_);
-        return;
-    }
-    if (scroll_max_ > 0.5f && Contains(ScrollBarHitRect(), x, y)) {
-        BeginScrollDrag(y);
-        if (hwnd_) SetCapture(hwnd_);
-        return;
-    }
-    if (y >= kHeaderHeight) {
-        // 行列先记录为点击目标，抬手再执行；触摸移动超过阈值转为拖动。
-        pointer_target_ = PointerTarget::Row;
-        pointer_pan_candidate_ =
-            source == PointerSource::Touch && scroll_max_ > 0.5f;
-        pointer_press_y_ = y;
-        pointer_press_scroll_ = scroll_;
-        if (hwnd_) SetCapture(hwnd_);
-    }
-}
-
-void SettingsWindow::OnPointerMove(float x, float y, PointerSource source) {
-    if (scroll_dragging_) {
-        UpdateScrollDrag(y);
-        return;
-    }
-    if (dragging_) {
-        POINT cursor = {};
-        GetCursorPos(&cursor);
-        SetWindowPos(hwnd_, nullptr,
-                     drag_window_start_.left +
-                         (cursor.x - drag_cursor_start_.x),
-                     drag_window_start_.top +
-                         (cursor.y - drag_cursor_start_.y),
-                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        return;
-    }
-    if (pointer_pan_candidate_) {
-        const float delta = pointer_press_y_ - y;
-        if (std::fabs(delta) > 4.0f) {
-            pointer_pan_candidate_ = false;
-            pointer_panning_ = true;
-            pointer_target_ = PointerTarget::None;
-        }
-        if (pointer_panning_) {
-            SetScroll(pointer_press_scroll_ + delta);
-            return;
-        }
-    }
-    if (source == PointerSource::Touch) return;
-
-    const bool over_scroll =
-        scroll_max_ > 0.5f && Contains(ScrollBarHitRect(), x, y);
-    if (over_scroll != scroll_hover_) {
-        scroll_hover_ = over_scroll;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-    const bool close = Contains(CloseRect(), x, y);
-    if (close != close_hover_) {
-        close_hover_ = close;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-    const int row = HitRow(x, y);
-    if (row != hover_row_) {
-        hover_row_ = row;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-    const bool clear =
-        row == RowShortcut &&
-        (settings_.hotkey_vk != 0 || capturing_hotkey_) &&
-        Contains(ControlHitRect(ShortcutClearRect(row)), x, y);
-    if (clear != clear_hover_) {
-        clear_hover_ = clear;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-    bool interactive = false;
-    if (row >= 0) {
-        if (row == RowShortcut) {
-            interactive = Contains(ControlHitRect(ShortcutRect(row)), x, y);
-        } else if (IsSubRow(row)) {
-            const bool parent_on =
-                RowToggleValue(settings_, SubRowParent(row));
-            interactive =
-                parent_on &&
-                (SubRowIsChoice(row)
-                     ? Contains(ControlHitRect(ChoiceRect(row)), x, y)
-                     : Contains(ControlHitRect(ToggleRect(row)), x, y));
-        } else if (kRows[row].toggle) {
-            interactive =
-                Contains(ControlHitRect(ToggleRect(row)), x, y) ||
-                (IsExpandable(row) &&
-                 Contains(ChevronHitRect(RowRect(row)), x, y));
-        } else {
-            interactive = Contains(ControlHitRect(ChoiceRect(row)), x, y);
-        }
-    }
-    SetCursor(LoadCursorW(nullptr,
-                          (interactive || close || over_scroll) ? IDC_HAND
-                                                               : IDC_ARROW));
-}
-
-void SettingsWindow::OnPointerUp(float x, float y, PointerSource source) {
-    (void)source;
-    const PointerTarget target = pointer_target_;
-    const bool panning = pointer_panning_;
-    pointer_target_ = PointerTarget::None;
-    pointer_pan_candidate_ = false;
-    pointer_panning_ = false;
-
-    if (scroll_dragging_) {
-        scroll_dragging_ = false;
-        if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
-    }
-    if (dragging_) {
-        dragging_ = false;
-        if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
-        return;
-    }
-    if (panning) {
-        if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
-        return;
-    }
-
-    // 先取快照再释放捕获：ReleaseCapture 触发的 WM_CAPTURECHANGED
-    // 会清理交互与悬停状态。
-    const bool close =
-        target == PointerTarget::Close && Contains(CloseRect(), x, y);
-    const bool click =
-        target == PointerTarget::Row && y >= kHeaderHeight &&
-        !(scroll_max_ > 0.5f && Contains(ScrollBarHitRect(), x, y));
-    if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
-    if (close) {
-        Close();
-        return;
-    }
-    if (click) HandleRowClick(x, y);
-}
-
-void SettingsWindow::CancelHotkeyCaptureAt(float x, float y) {
-    if (!capturing_hotkey_) return;
-    const int hit = HitRow(x, y);
-    const bool on_control =
-        hit == RowShortcut &&
-        (Contains(ControlHitRect(ShortcutRect(hit)), x, y) ||
-         Contains(ControlHitRect(ShortcutClearRect(hit)), x, y));
-    if (on_control) return;
-    capturing_hotkey_ = false;
-    clear_hover_ = false;
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-// 行的点击动作：鼠标按下与触摸轻点共用。
-void SettingsWindow::HandleRowClick(float x, float y) {
-    const int row = HitRow(x, y);
-    if (row < 0) return;
-
-    if (row == RowShortcut) {
-        if ((settings_.hotkey_vk != 0 || capturing_hotkey_) &&
-            Contains(ControlHitRect(ShortcutClearRect(row)), x, y)) {
-            ClearHotkey();
-        } else if (Contains(ControlHitRect(ShortcutRect(row)), x, y)) {
-            capturing_hotkey_ = true;
-            clear_hover_ = false;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
-        return;
-    }
-    if (IsSubRow(row)) {
-        const bool parent_on = RowToggleValue(settings_, SubRowParent(row));
-        if (parent_on) {
-            if (SubRowIsChoice(row)) {
-                if (Contains(ControlHitRect(ChoiceRect(row)), x, y)) {
-                    ChooseRow(row);
-                }
-            } else if (Contains(ControlHitRect(ToggleRect(row)), x, y)) {
-                ToggleRow(row);
-            }
-        }
-        return;
-    }
-    if (kRows[row].toggle) {
-        if (Contains(ControlHitRect(ToggleRect(row)), x, y)) {
-            ToggleRow(row);
-        } else if (IsExpandable(row) &&
-                   Contains(ChevronHitRect(RowRect(row)), x, y)) {
-            ToggleExpanded(row);
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
-        return;
-    }
-    if (Contains(ControlHitRect(ChoiceRect(row)), x, y)) {
-        ChooseRow(row);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 消息处理
 // ---------------------------------------------------------------------------
 
@@ -1807,29 +1594,248 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
         case WM_ERASEBKGND:
             return 1;
 
-        case WM_TOUCH:
-            HandleTouch(LOWORD(wparam),
-                        reinterpret_cast<HTOUCHINPUT>(lparam));
-            return 0;
+        case WM_GESTURE: {
+            GESTUREINFO info = {};
+            info.cbSize = sizeof(info);
+            if (!GetGestureInfo(reinterpret_cast<HGESTUREINFO>(lparam),
+                                &info)) {
+                return 0;
+            }
+            LRESULT handled = 0;
+            if (info.dwID == GID_BEGIN || info.dwID == GID_PAN) {
+                POINT point = {info.ptsLocation.x, info.ptsLocation.y};
+                ScreenToClient(hwnd, &point);
+                const float x = point.x / scale_;
+                const float y = point.y / scale_;
+                if (info.dwID == GID_BEGIN) {
+                    // 起点在滚动条上：由手势直接拖滑块，不依赖鼠标捕获。
+                    scroll_gesture_ = !menu_open_ &&
+                                      Contains(ScrollBarRect(), x, y);
+                    if (scroll_gesture_) BeginScrollDrag(y);
+                    // 标题栏拖动已捕获鼠标时手势不介入，并上报“已处理”，
+                    // 避免系统默认处理打断窗口拖动。下拉弹层打开期间不滚动。
+                    const bool control_drag = GetCapture() == hwnd;
+                    pan_active_ = !scroll_gesture_ && !control_drag &&
+                                  !menu_open_ && scroll_max_ > 0.0f &&
+                                  y >= kHeaderHeight;
+                    pan_last_y_ = y;
+                    if (scroll_gesture_ || control_drag) handled = 1;
+                } else if (scroll_gesture_) {
+                    DragScrollTo(y);
+                    handled = 1;
+                } else if (pan_active_) {
+                    const float delta = pan_last_y_ - y;
+                    pan_last_y_ = y;
+                    SetScroll(scroll_ + delta);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    handled = 1;
+                } else if (GetCapture() == hwnd) {
+                    handled = 1;
+                }
+            } else if (info.dwID == GID_END) {
+                if (scroll_gesture_) EndScrollDrag();
+                scroll_gesture_ = false;
+                pan_active_ = false;
+            }
+            CloseGestureInfoHandle(reinterpret_cast<HGESTUREINFO>(lparam));
+            return handled;
+        }
+
+        case WM_TIMER:
+            if (wparam == kTimerScrollGrow) {
+                const bool active =
+                    scroll_hover_ || scroll_pressed_ || scroll_dragging_;
+                const float target = active ? 1.0f : 0.0f;
+                scroll_grow_ += (target - scroll_grow_) * 0.30f;
+                if (std::fabs(target - scroll_grow_) <= 0.01f) {
+                    scroll_grow_ = target;
+                    KillTimer(hwnd, kTimerScrollGrow);
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP: {
+            // 长按滚动条会被系统翻译成右键，只屏蔽滚动条区域内的这次右键。
+            const float x = GET_X_LPARAM(lparam) / scale_;
+            const float y = GET_Y_LPARAM(lparam) / scale_;
+            if (scroll_max_ > 0.5f && Contains(ScrollBarRect(), x, y)) {
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CONTEXTMENU: {
+            POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (point.x == -1 && point.y == -1) break;  // 键盘触发的菜单
+            ScreenToClient(hwnd, &point);
+            if (scroll_max_ > 0.5f &&
+                Contains(ScrollBarRect(), point.x / scale_,
+                         point.y / scale_)) {
+                return 0;
+            }
+            break;
+        }
 
         case WM_LBUTTONDOWN: {
-            if (menu_open_ || ui::IsPromotedPointerMouse()) return 0;
-            OnPointerDown(GET_X_LPARAM(lparam) / scale_,
-                          GET_Y_LPARAM(lparam) / scale_,
-                          ui::PointerSource::Mouse);
+            if (menu_open_) {
+                // 弹层是独立窗口，落到本窗口的按下必然在弹层外；记下它
+                // 让弹层立即收起，避免快速轻点被轮询漏掉。
+                POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                ClientToScreen(hwnd, &point);
+                menu_press_point_ = point;
+                menu_press_seen_ = true;
+                return 0;
+            }
+            const float x = GET_X_LPARAM(lparam) / scale_;
+            const float y = GET_Y_LPARAM(lparam) / scale_;
+            if (capturing_hotkey_) {
+                const int hit = HitRow(x, y);
+                const bool on_control =
+                    hit == RowShortcut &&
+                    (Contains(ControlHitRect(ShortcutRect(hit)), x, y) ||
+                     Contains(ControlHitRect(ShortcutClearRect(hit)), x, y));
+                if (!on_control) {
+                    capturing_hotkey_ = false;
+                    clear_hover_ = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            if (Contains(CloseRect(), x, y)) {
+                Close();
+                return 0;
+            }
+            if (Contains(ScrollBarRect(), x, y)) {
+                BeginScrollDrag(y);
+                return 0;
+            }
+            if (y < kHeaderHeight) {
+                dragging_ = true;
+                SetCapture(hwnd);
+                GetCursorPos(&drag_cursor_start_);
+                GetWindowRect(hwnd, &drag_window_start_);
+                return 0;
+            }
+            const int row = HitRow(x, y);
+            if (row < 0) return 0;
+
+            if (row == RowShortcut) {
+                if ((settings_.hotkey_vk != 0 || capturing_hotkey_) &&
+                    Contains(ControlHitRect(ShortcutClearRect(row)), x, y)) {
+                    ClearHotkey();
+                } else if (Contains(ControlHitRect(ShortcutRect(row)), x, y)) {
+                    capturing_hotkey_ = true;
+                    clear_hover_ = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (IsSubRow(row)) {
+                const bool parent_on =
+                    RowToggleValue(settings_, SubRowParent(row));
+                if (parent_on) {
+                    if (SubRowIsChoice(row)) {
+                        if (Contains(ControlHitRect(ChoiceRect(row)), x, y)) {
+                            ChooseRow(row);
+                        }
+                    } else if (Contains(ControlHitRect(ToggleRect(row)), x,
+                                        y)) {
+                        ToggleRow(row);
+                    }
+                }
+                return 0;
+            }
+            if (kRows[row].toggle) {
+                if (Contains(ControlHitRect(ToggleRect(row)), x, y)) {
+                    ToggleRow(row);
+                } else if (IsExpandable(row) &&
+                           Contains(ChevronHitRect(RowRect(row)), x, y)) {
+                    ToggleExpanded(row);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (Contains(ControlHitRect(ChoiceRect(row)), x, y)) {
+                ChooseRow(row);
+            }
             return 0;
         }
 
         case WM_MOUSEMOVE: {
-            if (ui::IsPromotedPointerMouse()) return 0;
+            if (dragging_) {
+                POINT cursor = {};
+                GetCursorPos(&cursor);
+                SetWindowPos(hwnd, nullptr,
+                             drag_window_start_.left +
+                                 (cursor.x - drag_cursor_start_.x),
+                             drag_window_start_.top +
+                                 (cursor.y - drag_cursor_start_.y),
+                             0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                return 0;
+            }
             if (!tracking_leave_) {
                 TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&track);
                 tracking_leave_ = true;
             }
-            OnPointerMove(GET_X_LPARAM(lparam) / scale_,
-                          GET_Y_LPARAM(lparam) / scale_,
-                          ui::PointerSource::Mouse);
+            const float x = GET_X_LPARAM(lparam) / scale_;
+            const float y = GET_Y_LPARAM(lparam) / scale_;
+            if (scroll_dragging_) {
+                DragScrollTo(y);
+                return 0;
+            }
+            const bool over_bar = Contains(ScrollBarRect(), x, y);
+            if (over_bar != scroll_hover_) {
+                scroll_hover_ = over_bar;
+                UpdateScrollGrow();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            const bool close = Contains(CloseRect(), x, y);
+            if (close != close_hover_) {
+                close_hover_ = close;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            const int row = HitRow(x, y);
+            if (row != hover_row_) {
+                hover_row_ = row;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            const bool clear =
+                row == RowShortcut &&
+                (settings_.hotkey_vk != 0 || capturing_hotkey_) &&
+                Contains(ControlHitRect(ShortcutClearRect(row)), x, y);
+            if (clear != clear_hover_) {
+                clear_hover_ = clear;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            bool interactive = false;
+            if (row >= 0) {
+                if (row == RowShortcut) {
+                    interactive =
+                        Contains(ControlHitRect(ShortcutRect(row)), x, y);
+                } else if (IsSubRow(row)) {
+                    const bool parent_on =
+                        RowToggleValue(settings_, SubRowParent(row));
+                    interactive =
+                        parent_on &&
+                        (SubRowIsChoice(row)
+                             ? Contains(ControlHitRect(ChoiceRect(row)), x, y)
+                             : Contains(ControlHitRect(ToggleRect(row)), x,
+                                        y));
+                } else if (kRows[row].toggle) {
+                    interactive =
+                        Contains(ControlHitRect(ToggleRect(row)), x, y) ||
+                        (IsExpandable(row) &&
+                         Contains(ChevronHitRect(RowRect(row)), x, y));
+                } else {
+                    interactive = Contains(ControlHitRect(ChoiceRect(row)), x,
+                                           y);
+                }
+            }
+            SetCursor(LoadCursorW(
+                nullptr, (interactive || close) ? IDC_HAND : IDC_ARROW));
             return 0;
         }
 
@@ -1839,21 +1845,27 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             clear_hover_ = false;
             hover_row_ = -1;
             scroll_hover_ = false;
+            UpdateScrollGrow();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
-        case WM_LBUTTONUP: {
-            if (ui::IsPromotedPointerMouse()) return 0;
-            OnPointerUp(GET_X_LPARAM(lparam) / scale_,
-                        GET_Y_LPARAM(lparam) / scale_,
-                        ui::PointerSource::Mouse);
-            return 0;
-        }
+        case WM_LBUTTONUP:
+            if (scroll_dragging_) {
+                EndScrollDrag();
+                return 0;
+            }
+            if (dragging_) {
+                dragging_ = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
+            break;
 
         case WM_CAPTURECHANGED:
-            if (scroll_dragging_) {
-                scroll_dragging_ = false;
-                InvalidateRect(hwnd, nullptr, FALSE);
+            // 按住期间即使捕获被系统收回也继续拖动，松手再清理。
+            if (scroll_dragging_ &&
+                (GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                EndScrollDrag();
             }
             if (dragging_) {
                 dragging_ = false;
@@ -1862,9 +1874,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
                 close_hover_ = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            pointer_target_ = PointerTarget::None;
-            pointer_pan_candidate_ = false;
-            pointer_panning_ = false;
             return 0;
 
         case WM_MOUSEWHEEL: {

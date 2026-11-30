@@ -26,6 +26,16 @@ SEGMENT_TYPE_RE = re.compile(
 
 TYPE_ALIASES = {"doc": "docs"}
 
+# 回退提交：约定式 `revert:` 前缀，或 git revert 默认的 `Revert "..."`。
+REVERT_SUBJECT_RE = re.compile(r"^\s*(?:revert\s*[:：]|revert\s+\")", re.IGNORECASE)
+# git revert 在正文里记录的被撤销提交（可能是缩写 sha）。
+REVERTS_COMMIT_RE = re.compile(
+    r"This reverts commit ([0-9a-f]{7,40})", re.IGNORECASE
+)
+
+RECORD_SEP = "\x1e"
+FIELD_SEP = "\x1f"
+
 CATEGORY_ORDER = [
     ("feat", "新功能（feat）"),
     ("fix", "修复（fix）"),
@@ -116,6 +126,16 @@ def split_segments(subject: str) -> list[tuple[str, str]]:
     return entries
 
 
+def is_revert(subject: str) -> bool:
+    text = VERSION_PREFIX_RE.sub("", subject.strip())
+    return bool(REVERT_SUBJECT_RE.match(text))
+
+
+def revert_target(body: str) -> str | None:
+    match = REVERTS_COMMIT_RE.search(body)
+    return match.group(1).lower() if match else None
+
+
 def collect(tag: str, from_tag: str | None, commit: str) -> list[tuple[str, str]]:
     if from_tag:
         base = commit_of(from_tag)
@@ -125,12 +145,51 @@ def collect(tag: str, from_tag: str | None, commit: str) -> list[tuple[str, str]
         rev_range = commit
         print("range: first commit..%s" % tag, file=sys.stderr)
 
-    raw = git("log", "--reverse", "--pretty=format:%s%x1e", rev_range)
+    raw = git(
+        "log",
+        "--reverse",
+        "--pretty=format:%H%x1f%s%x1f%b%x1e",
+        rev_range,
+    )
+    commits: list[tuple[str, str, str]] = []
+    for record in raw.split(RECORD_SEP):
+        record = record.strip()
+        if not record:
+            continue
+        parts = record.split(FIELD_SEP, 2)
+        if len(parts) < 2:
+            continue
+        commits.append(
+            (parts[0].strip(), parts[1].strip(), parts[2] if len(parts) > 2 else "")
+        )
+
+    # revert 本身、以及能定位到的被撤销提交都不进入说明；定位不到 sha 时
+    # 至少跳过 revert 本身。
+    revert_shas = {sha for sha, subject, _ in commits if is_revert(subject)}
+    reverted_shas: set[str] = set()
+    for sha, subject, body in commits:
+        if sha not in revert_shas:
+            continue
+        target = revert_target(body)
+        if not target:
+            continue
+        for other_sha, _, _ in commits:
+            if other_sha.startswith(target):
+                reverted_shas.add(other_sha)
+
+    skipped = revert_shas | reverted_shas
+    if skipped:
+        print(
+            "skip: %d revert(s), %d reverted commit(s)"
+            % (len(revert_shas), len(reverted_shas)),
+            file=sys.stderr,
+        )
+
     entries: list[tuple[str, str]] = []
-    for subject in raw.split("\x1e"):
-        subject = subject.strip()
-        if subject:
-            entries.extend(split_segments(subject))
+    for sha, subject, _ in commits:
+        if sha in skipped:
+            continue
+        entries.extend(split_segments(subject))
     return entries
 
 

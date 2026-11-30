@@ -1,4 +1,4 @@
-// 主界面视图：布局、绘制、命中测试、指针/滚轮交互与动画。
+// 主界面视图：布局、绘制、命中测试、鼠标/滚轮交互与动画。
 // 不持有业务数据，所有内容通过 Model 注入；语义动作通过 ViewAction 返回。
 #pragma once
 
@@ -14,7 +14,6 @@
 
 #include "core/models.h"
 #include "ui/canvas.h"
-#include "ui/pointer.h"
 #include "ui/text.h"
 #include "ui/theme.h"
 
@@ -158,14 +157,24 @@ public:
     void HideToast();
     void ResetHover();
 
-    // 统一指针输入：鼠标与触摸共用同一套按下/移动/抬起判定。
-    // 触摸可拖动内容与滚动条；鼠标拖动标题栏移动窗口，不改滚动位置。
-    ViewAction OnPointerDown(float x, float y, PointerSource source);
-    ViewAction OnPointerMove(float x, float y, PointerSource source);
-    ViewAction OnPointerUp(float x, float y, PointerSource source);
+    ViewAction OnMouseDown(float x, float y);
+    ViewAction OnMouseUp(float x, float y);
+    ViewAction OnMouseMove(float x, float y);
     void OnMouseLeave();
     bool OnWheel(float delta);
     void CancelInteraction();
+    // 触摸平移：CanPanAt 判断该点是否属于可滚动的内容区；PanBy 按位移
+    // 直接滚动（正值向下滚动），抬手前不做缓动以保持跟手。
+    bool CanPanAt(float x, float y) const;
+    // 是否落在滚动条命中区：用于屏蔽长按触摸翻译出的右键菜单。
+    bool IsScrollBarPoint(float x, float y) const;
+    void PanBy(float delta);
+    // 手势起点落在滚动条上时直接拖动滑块：不依赖鼠标捕获，触摸也跟手。
+    bool BeginScrollGesture(float x, float y);
+    void DragScrollTo(float y);
+    void EndScrollGesture();
+    // 手势成立时清掉按下的点击目标，避免拖动结束被当成点击。
+    void CancelPress();
 
     Hit HitTest(float x, float y) const;
     bool OverInteractive(float x, float y) const;
@@ -196,7 +205,6 @@ private:
     D2D1_RECT_F ScrollThumbRect() const;
     void SetHover(const Hit& hit);
     void SetScrollTarget(float value);
-    void BeginScrollDrag(float y);
     float HoverEject(std::uint32_t disk_number) const;
     float HoverOpen(wchar_t letter) const;
     float HoverVolume(const std::wstring& volume_path) const;
@@ -222,26 +230,23 @@ private:
 
     Hit hovered_;
     Hit pressed_;
-    // 统一交互状态：同一时刻只允许一个进行中的手势。
-    enum class Interaction { None, Pressed, ScrollDrag, WindowDrag, Pan };
-    Interaction interaction_ = Interaction::None;
-    // 触摸拖动候选：按下先当作轻点，移动超过阈值才转为 Pan。
-    bool pan_started_ = false;
-    float press_y_ = 0.0f;
-    float press_scroll_ = 0.0f;
     // 最近一次鼠标移动的位置（屏幕坐标）。设备列表定时刷新会重建布局，
     // 仅靠索引无法判断指针下还是不是同一个按钮，需要按此位置重新命中。
     POINT pointer_screen_ = {};
     bool pointer_inside_ = false;
     bool hover_revalidate_ = false;
     bool scroll_hover_ = false;
+    // 按下滚动条即加粗（触摸没有 hover 阶段），松手或手势结束才恢复。
+    bool scroll_pressed_ = false;
+    bool scroll_dragging_ = false;
     float scroll_drag_start_y_ = 0.0f;
     float scroll_drag_start_target_ = 0.0f;
     float scroll_grow_ = 0.0f;
 
+    bool dragging_window_ = false;
+    bool edge_clamping_ = false;
     POINT drag_cursor_start_ = {};
     RECT drag_window_start_ = {};
-    bool edge_clamping_ = false;
 
     std::unordered_map<std::uint32_t, float> hover_eject_;
     std::unordered_map<wchar_t, float> hover_open_;
